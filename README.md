@@ -145,7 +145,15 @@ Optional sampler inputs:
 | `max_vram` | GPU budget in GiB for the model weights. `0` = use all free VRAM. Lower it (e.g. `8`) when the big models do not fit |
 | `flash_attention` | sd.cpp flash attention on the diffusion pass (`--flash-attn off,diffusion=on`) |
 | `text_encoder_cpu` | run the text encoder on the CPU (`--params-backend te=cpu`, default on): it never sits in VRAM, leaving more of the card to the diffusion model and LoRAs, at the cost of slower prompt encoding |
+| `sigma_preset` | a published distilled schedule (`--sigmas` + the step count it implies), e.g. `qwen-image-2.1-turbo` for Qwen-Image 2.1 Turbo: 8 intervals instead of 25 steps, the same list the native app ships. Overrides `sigmas` |
+| `cache_mode` | sd.cpp's step cache (`--cache-mode`): `cache-dit` / `easycache` on transformer models, `spectrum` on UNets too. Ignored when a distilled schedule is active, where every step is load-bearing |
 | `randomize_prompt` | keep one option of every `{a\|b\|c}` group in the positive prompt, picked at random — on by default, see below |
+
+A `sigma_preset` decides the render's step count: the workflow's `steps` widget
+is replaced by one interval per pair of sigma values, the same way the app
+sizes a distilled model. `sigmas` stays the escape hatch for a custom list or
+an engine preset name (`minimax-h3-image`, `hyperflow-h3-flash-4`, …); the
+server path needs numbers, so a name there falls back to the spawn path.
 
 ### Server mode (one resident engine instead of a process per render)
 

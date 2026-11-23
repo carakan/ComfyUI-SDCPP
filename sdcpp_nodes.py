@@ -348,6 +348,25 @@ SCHEDULERS = [
     "flux2", "flux", "beta", "llada_image",
 ]
 
+# The engine's named schedules (sd-cli --help lists them), expanded to their
+# values. The numbers are what the sampler takes, so the server path, which
+# needs an array of floats, serves them the same way the spawn path does.
+# qwen-image-2.1-turbo is the distilled schedule the app ships for Qwen-Image
+# 2.1 Turbo; it runs those 8 intervals instead of 25 steps.
+SIGMA_PRESETS = {
+    "none": "",
+    "qwen-image-2.1-turbo": "1.0,0.978453,0.95418,0.926626,0.89508,0.845148,0.704534,0.414568,0.0",
+    "p-h3-image": "1.0,0.984753,0.967905,0.951688,0.925372,0.881923,0.810083,0.528718,0.0",
+    "minimax-h3-image": "1.0,0.9675236940383911,0.8875485062599182,0.75,0.5327739119529724,0.23200887441635132,0.0",
+    "hyperflow-h3-flash-4": "1.0,0.962575853,0.755781889,0.312497854,0.0",
+    "hyperflow-h3-flash-6": "1.0,0.982655942,0.914642572,0.674755692,0.385223746,0.159055337,0.0",
+    "hyperflow-h3-flash-8": "1.0,0.993909776,0.9842875,0.966063678,0.923076928,0.834942341,0.696852028,0.468753338,0.0",
+}
+
+# The modes the app offers. cache-dit and easycache work on transformer
+# models, spectrum also on UNets; sd.cpp rejects the wrong pairing itself.
+CACHE_MODES = ["off", "cache-dit", "spectrum", "easycache"]
+
 
 def sdcli_path():
     return os.environ.get("SDCPP_BIN", "sd-cli")
@@ -1054,6 +1073,41 @@ def parse_sigma_list(sigmas):
     return values or None
 
 
+def sigma_schedule(sigmas_text, preset="none"):
+    """The schedule to send and the step count it implies.
+
+    A preset wins over the free-text field, which stays the escape hatch for a
+    list (or an engine name such as `minimax-h3-image`) the table does not
+    carry. The engine takes one interval per pair of sigma values, so N values
+    replace N-1 steps - the way the app sizes a distilled model. A step count
+    of 0 means "leave the workflow's value alone" (a preset name, not numbers).
+    """
+    schedule = SIGMA_PRESETS.get((preset or "none").strip(), "")
+    if not schedule:
+        schedule = sigmas_text.strip()
+    if not schedule:
+        return "", 0
+    values = parse_sigma_list(schedule)
+    return schedule, (len(values) - 1 if values else 0)
+
+
+def cache_mode_arg(cache_mode, schedule):
+    """The --cache-mode value, or "" when this render should not use one.
+
+    A distilled schedule has no redundant step to reuse, and skipping one of
+    its eight steps costs more than the cache saves; the app disables its fast
+    mode for those models for the same reason.
+    """
+    mode = (cache_mode or "").strip().lower()
+    if mode in ("", "off", "disabled"):
+        return ""
+    if schedule.strip():
+        print(f"[sdcpp] cache mode {mode!r} is off for this render: the sigma "
+              f"schedule already replaces the steps the cache would skip")
+        return ""
+    return mode
+
+
 def model_context_args(diffusion_model, vae, tokenizer, encoders, vision_encoder, lora,
                        max_vram=0.0, offload_to_cpu=False, flash_attention=False,
                        text_encoder_cpu=True, model_args=""):
@@ -1156,7 +1210,7 @@ def merge_lora_entries(entries):
 def server_request(prompt, negative_prompt, width, height, steps, cfg_scale, seed,
                    sampling_method, scheduler, flow_shift, sigmas, strength,
                    vae_tiling, lora, prompt_loras, workdir, reference_image_4, reference_images,
-                   model_args_str="", batch_count=None):
+                   model_args_str="", batch_count=None, cache_mode=""):
     """The native img_gen body for one render.
 
     Images go as base64 PNG strings (the server reads them inline, no paths).
@@ -1199,6 +1253,9 @@ def server_request(prompt, negative_prompt, width, height, steps, cfg_scale, see
         body["lora"] = merge_lora_entries(resolved)
     if vae_tiling:
         body["vae_tiling_params"] = {"enabled": True}
+    if cache_mode:
+        # Top level, not in sample_params: the server maps it onto cache.mode.
+        body["cache_mode"] = cache_mode
     if batch_count is not None:
         body["batch_count"] = int(batch_count)
     if reference_image_4 is not None:
@@ -1525,7 +1582,8 @@ class SDCPPSampler:
                                                            "the ToshLLM engine (SDCPP_TOSHLLM_ENHANCEMENTS)."}),
                 "sigmas": ("STRING", {"default": "",
                                       "tooltip": "Explicit sigma schedule for distilled models, e.g. the "
-                                                 "Qwen-Image Turbo list. Empty uses the scheduler's own."}),
+                                                 "Qwen-Image Turbo list. Empty uses the scheduler's own. "
+                                                 "sigma_preset overrides this field."}),
                 "model_args": ("STRING", {"default": "",
                                           "tooltip": "Extra model args passed to sd.cpp as --model-args, "
                                                      "e.g. qwen_image_2_1_prefix_cache_type=q8_0 to shrink "
@@ -1545,6 +1603,19 @@ class SDCPPSampler:
                                                             "VRAM, leaving more of the card to the "
                                                             "diffusion model and LoRAs. Slower prompt "
                                                             "encoding."}),
+                "sigma_preset": (list(SIGMA_PRESETS), {"default": "none",
+                                                      "tooltip": "A published distilled schedule, which "
+                                                                 "also sets the step count (the engine runs "
+                                                                 "one interval per pair of sigma values). "
+                                                                 "Overrides the sigmas field; qwen-image-2.1-turbo "
+                                                                 "is the app's 8-step Qwen-Image 2.1 Turbo "
+                                                                 "schedule."}),
+                "cache_mode": (CACHE_MODES, {"default": "off",
+                                             "tooltip": "sd.cpp's step cache (--cache-mode): reuse a step "
+                                                        "when the latents barely move. cache-dit and "
+                                                        "easycache are transformer models, spectrum also "
+                                                        "works on UNets. Ignored for a distilled sigma "
+                                                        "schedule, where every step matters."}),
             },
         }
 
@@ -1567,7 +1638,8 @@ class SDCPPSampler:
 
     def _render_with_server(self, context_args, prompt, negative_prompt, width, height,
                             steps, cfg_scale, seed, sampling_method, scheduler, flow_shift,
-                            sigmas, strength, vae_tiling, lora, reference_image_4, references):
+                            sigmas, strength, vae_tiling, lora, reference_image_4, references,
+                            cache_mode=""):
         """Render through the resident sd-server process.
 
         The server keeps the model loaded, so the second render of a workflow
@@ -1581,7 +1653,8 @@ class SDCPPSampler:
         body = server_request(clean_prompt, negative_prompt, width, height, steps,
                               cfg_scale, seed, sampling_method, scheduler, flow_shift,
                               sigmas, strength, vae_tiling, lora, prompt_loras,
-                              None, reference_image_4, references)
+                              None, reference_image_4, references,
+                              cache_mode=cache_mode)
         # Different workflows must not replace the model under an active job.
         with server.generation_lock:
             server.ensure(context_args, sdcli_env())
@@ -1601,7 +1674,8 @@ class SDCPPSampler:
                  reference_image_4=None, input_image=None, strength=1.0,
                  flash_attention=False, text_encoder_cpu=True,
                  reference_image_1=None, reference_image_2=None, reference_image_3=None,
-                 sigmas="", model_args="", randomize_prompt=True):
+                 sigmas="", model_args="", randomize_prompt=True,
+                 sigma_preset="none", cache_mode="off"):
         # The reference slots are batches: every image in them is one reference.
         references = []
         for group in (reference_image_1, reference_image_2, reference_image_3, input_image):
@@ -1614,6 +1688,16 @@ class SDCPPSampler:
             if expanded != prompt:
                 print(f"[sd-cli] randomized prompt: {expanded}")
                 prompt = expanded
+
+        # A distilled schedule decides the step count for this render; the step
+        # cache is off for it, because every one of its steps is load-bearing.
+        sigmas, schedule_steps = sigma_schedule(sigmas, sigma_preset)
+        if schedule_steps:
+            if steps != schedule_steps:
+                print(f"[sdcpp] {sigma_preset or 'the sigma schedule'} runs "
+                      f"{schedule_steps} steps (the workflow asked for {steps})")
+            steps = schedule_steps
+        cache_mode = cache_mode_arg(cache_mode, sigmas)
 
         binary = sdcli_path()
         if not server_mode_enabled() and not executable_available(binary):
@@ -1653,7 +1737,7 @@ class SDCPPSampler:
                                                 width, height, steps, cfg_scale, seed,
                                                 sampling_method, scheduler, flow_shift,
                                                 sigmas, strength, vae_tiling, lora,
-                                                reference_image_4, references)
+                                                reference_image_4, references, cache_mode)
             except Exception as error:
                 # The server is an optimisation, never a dependency: any
                 # failure goes back to the spawn path.
@@ -1687,6 +1771,8 @@ class SDCPPSampler:
                 # Distilled schedules (Qwen-Image Turbo) are lists of sigmas, not
                 # a scheduler name; sd.cpp takes them verbatim.
                 cmd += ["--sigmas", sigmas.strip()]
+            if cache_mode:
+                cmd += ["--cache-mode", cache_mode]
             if vae_tiling:
                 cmd += ["--vae-tiling"]
             if reference_image_4 is not None:
