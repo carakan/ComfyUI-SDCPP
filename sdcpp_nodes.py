@@ -479,6 +479,7 @@ def sdcli_env(width=None, height=None):
 import base64
 import contextlib
 import hashlib
+import http.client
 import urllib.error
 import atexit
 import signal
@@ -522,6 +523,30 @@ def server_idle_minutes():
         return float(os.environ.get("SDCPP_SERVER_IDLE_MINUTES", "10"))
     except ValueError:
         return 10.0
+
+
+def release_gpu_caches():
+    """Hand sd.cpp a clean GPU before it loads weights.
+
+    torch's caching allocator keeps freed blocks reserved, which on a 16 GiB
+    card is the difference between the big models fitting and not. It is only
+    worth doing when an engine has to load: a warm sd-server already owns its
+    memory in another process, and unloading ComfyUI's models there would make
+    a workflow that uses them again reload them for nothing.
+    """
+    try:
+        import gc
+        gc.collect()
+        comfy.model_management.unload_all_models()
+        comfy.model_management.soft_empty_cache(force=True)
+        if torch.backends.mps.is_available():
+            # sd-cli can only use what the driver still shows free; these two
+            # numbers say whether ComfyUI itself is the process holding it.
+            print(f"[sdcpp] MPS after release: tensors "
+                  f"{torch.mps.current_allocated_memory() / 2**20:.0f} MB, "
+                  f"driver {torch.mps.driver_allocated_memory() / 2**20:.0f} MB")
+    except Exception as error:
+        print(f"[sdcpp] could not release the torch GPU cache: {error}")
 
 
 def _b64_png(tensor):
@@ -665,6 +690,12 @@ class SDServer:
         self.generation_lock = threading.Lock()
         self.in_flight = 0
         self.model_loaded = False
+        # One HTTP connection for every status poll and request, protected by
+        # its own lock: the render thread, the idle watch and a second render
+        # all talk to the same server.
+        self._conn = None
+        self._conn_endpoint = None
+        self._http_lock = threading.Lock()
 
     # -- process -----------------------------------------------------------
     def alive(self):
@@ -673,23 +704,64 @@ class SDServer:
     def _log(self, message):
         print(f"[sd-server] {message}")
 
-    def _http(self, method, path, body=None, timeout=30):
-        host, port = server_endpoint()
-        url = f"http://{host}:{port}{path}"
-        data = json.dumps(body).encode("utf-8") if body is not None else None
-        request = urllib.request.Request(url, data=data, method=method,
-                                         headers={"Content-Type": "application/json"})
-        try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
-                raw = response.read()
-                return response.status, (json.loads(raw) if raw else {})
-        except urllib.error.HTTPError as error:
-            raw = error.read() if error.fp else b""
+    def _drop_connection(self):
+        """Close the kept-alive socket; the next request opens a new one."""
+        if self._conn is not None:
             try:
-                payload = json.loads(raw) if raw else {}
+                self._conn.close()
             except Exception:
-                payload = {"error": raw.decode("utf-8", errors="replace")}
-            return error.code, payload
+                pass
+        self._conn = None
+        self._conn_endpoint = None
+
+    def _connection(self, timeout):
+        endpoint = server_endpoint()
+        if self._conn is not None and self._conn_endpoint != endpoint:
+            self._drop_connection()
+        if self._conn is None:
+            self._conn = http.client.HTTPConnection(*endpoint, timeout=timeout)
+            self._conn_endpoint = endpoint
+        else:
+            # http.client keeps the old socket's timeout; a later poll that
+            # allowed 30 s would time out at 5 s without this.
+            self._conn.timeout = timeout
+            if self._conn.sock is not None:
+                self._conn.sock.settimeout(timeout)
+        return self._conn
+
+    def _http(self, method, path, body=None, timeout=30):
+        """One request over the kept-alive connection.
+
+        The render poll asks for the job state roughly twice a second; urllib
+        opened a TCP connection per request (about 130 per render), honoured
+        the environment's proxies for 127.0.0.1 and re-resolved everything
+        each time. One socket, reused and reconnected once when the server
+        closes it, is what the poll loop needs.
+        """
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        headers = {"Content-Type": "application/json"} if data is not None else {}
+        with self._http_lock:
+            for attempt in (0, 1):
+                conn = self._connection(timeout)
+                try:
+                    conn.request(method, path, body=data, headers=headers)
+                    response = conn.getresponse()
+                    raw = response.read()
+                    status = response.status
+                    break
+                except (http.client.HTTPException, OSError):
+                    # The server closes an idle keep-alive socket after a few
+                    # seconds. A GET is safe to repeat; a POST is not (a
+                    # second img_gen would start a second job), and every POST
+                    # is preceded by a status GET that refreshes the socket.
+                    self._drop_connection()
+                    if attempt or method not in ("GET", "HEAD"):
+                        raise
+        try:
+            payload = json.loads(raw) if raw else {}
+        except ValueError:
+            payload = {"error": raw.decode("utf-8", errors="replace")}
+        return status, payload
 
     def _status(self):
         """Return the /models/status payload, or None when the server is away."""
@@ -775,6 +847,7 @@ class SDServer:
 
     def stop(self):
         with self.lock:
+            self._drop_connection()
             if self.process is None:
                 if self.log_handle is not None:
                     self.log_handle.close()
@@ -862,8 +935,13 @@ class SDServer:
         self._start_idle_watch()
         self._wait_ready()
 
-    def ensure(self, context_args, env):
-        """Reuse the running server only when the loaded context matches."""
+    def ensure(self, context_args, env, before_load=None):
+        """Reuse the running server only when the loaded context matches.
+
+        `before_load` runs only when the server really has to (re)start, so the
+        caller can hand the new process a clean GPU without paying that on
+        every warm render.
+        """
         with self.lock, _server_process_lock():
             if not self.alive():
                 self.stop()
@@ -878,6 +956,8 @@ class SDServer:
                     self._wait_ready()
                     return True
             self.stop()
+            if before_load is not None:
+                before_load()
             try:
                 self._start(context_args, env)
             except Exception:
@@ -922,6 +1002,31 @@ class SDServer:
         self.idle_thread.start()
 
     # -- render ------------------------------------------------------------
+    def _cancel_job(self, job_id, wait=False, timeout=60):
+        """Cancel a job so the single worker is free for the next prompt.
+
+        With `wait`, block until the worker leaves the job. The fallback to a
+        spawned engine runs right after an error, and the two must never draw
+        on the same GPU at the same time. A user interrupt does not wait: the
+        next request queues behind the stopping job, which is harmless, and
+        the interrupt should return immediately.
+        """
+        try:
+            self._http("POST", f"/sdcpp/v1/jobs/{job_id}/cancel", {}, timeout=10)
+        except Exception:
+            return
+        if not wait:
+            return
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                status, job = self._http("GET", f"/sdcpp/v1/jobs/{job_id}", timeout=10)
+            except Exception:
+                return
+            if status != 200 or job.get("status") in ("cancelled", "failed", "completed"):
+                return
+            time.sleep(0.2)
+
     def render(self, body, steps, timeout=3600):
         """Submit a generation and wait for it. Cancellations cancel the job."""
         with self.lock:
@@ -942,15 +1047,17 @@ class SDServer:
 
         progress = comfy.utils.ProgressBar(steps)
         deadline = time.time() + timeout
+        completed = False
+        interrupted = False
         try:
             while time.time() < deadline:
                 try:
                     comfy.model_management.throw_exception_if_processing_interrupted()
-                except Exception:
-                    try:
-                        self._http("POST", f"/sdcpp/v1/jobs/{job_id}/cancel", {}, timeout=10)
-                    except Exception:
-                        pass
+                except BaseException:
+                    # ComfyUI's interrupt inherits BaseException, not Exception.
+                    # Catching Exception here left the job generating: the next
+                    # queued prompt then waited for the abandoned render.
+                    interrupted = True
                     raise
 
                 status, job = self._http("GET", f"/sdcpp/v1/jobs/{job_id}", timeout=30)
@@ -965,15 +1072,20 @@ class SDServer:
                 if total:
                     progress.update(int(job_progress.get("completed") or 0))
                 if state == "completed":
+                    completed = True
                     break
                 if state in ("failed", "cancelled"):
                     error = job.get("error") or {}
                     raise RuntimeError(f"sd-server job {state}: {error.get('message') or error}")
                 time.sleep(0.4)
             else:
-                self._http("POST", f"/sdcpp/v1/jobs/{job_id}/cancel", {}, timeout=10)
                 raise RuntimeError("sd-server job did not finish in time")
         finally:
+            if not completed:
+                # Whatever went wrong, the worker must not keep generating:
+                # the caller falls back to a spawned engine on an error, and
+                # two engines on one GPU is the slowest state possible.
+                self._cancel_job(job_id, wait=not interrupted)
             self.in_flight -= 1
             self.last_used = time.time()
 
@@ -1657,7 +1769,7 @@ class SDCPPSampler:
                               cache_mode=cache_mode)
         # Different workflows must not replace the model under an active job.
         with server.generation_lock:
-            server.ensure(context_args, sdcli_env())
+            server.ensure(context_args, sdcli_env(), before_load=release_gpu_caches)
             images = server.render(body, steps)
         out = []
         for raw in images:
@@ -1716,21 +1828,6 @@ class SDCPPSampler:
             model_args=model_args,
         )
 
-        # sd.cpp takes over the GPU for the whole run. Hand it a clean slate:
-        # torch's caching allocator keeps freed blocks reserved, which on this
-        # 16 GiB card is the difference between the big models fitting and not.
-        try:
-            import gc
-            gc.collect()
-            comfy.model_management.unload_all_models()
-            comfy.model_management.soft_empty_cache(force=True)
-            if torch.backends.mps.is_available():
-                # sd-cli can only use what the driver still shows free; these two
-                # numbers say whether ComfyUI itself is the process holding it.
-                print(f"[sdcpp] MPS after release: tensors {torch.mps.current_allocated_memory() / 2**20:.0f} MB, driver {torch.mps.driver_allocated_memory() / 2**20:.0f} MB")
-        except Exception as error:
-            print(f"[sdcpp] could not release the torch GPU cache: {error}")
-
         if server_mode_enabled():
             try:
                 return self._render_with_server(context_args, prompt, negative_prompt,
@@ -1742,6 +1839,12 @@ class SDCPPSampler:
                 # The server is an optimisation, never a dependency: any
                 # failure goes back to the spawn path.
                 print(f"[sd-server] server path failed, falling back to sd-cli: {error}")
+
+        # sd.cpp takes over the GPU for the whole run. Hand it a clean slate:
+        # torch's caching allocator keeps freed blocks reserved, which on this
+        # 16 GiB card is the difference between the big models fitting and not.
+        # The server path does this only when it has to load a model itself.
+        release_gpu_caches()
 
         if not executable_available(binary):
             raise FileNotFoundError(

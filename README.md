@@ -184,11 +184,24 @@ What the node does in server mode:
 1. starts `sd-server` with the workflow's model context (the same
    `--diffusion-model`, `--vae`, `--llm`, `--lora-model-dir` flags the spawn
    path would use) and waits until it reports `state: ready`;
-2. posts the render to `/sdcpp/v1/img_gen` and polls `/sdcpp/v1/jobs/{id}` — a stop (user cancel or timeout) cancels the job, never the process;
+2. posts the render to `/sdcpp/v1/img_gen` and polls `/sdcpp/v1/jobs/{id}`
+   over one kept-alive connection — a stop (user cancel, interrupt or timeout)
+   cancels the job, never the process;
 3. decodes the returned image and hands it to ComfyUI.
 
 Differences worth knowing:
 
+- **A cancel reaches the job.** ComfyUI's interrupt is a `BaseException`, not an
+  `Exception`; the node forwards it as a job cancel, so the server's worker
+  stops at the next step boundary and the next queued prompt does not wait for
+  an abandoned render. The interrupt itself returns at once.
+- **A warm server is left alone.** The Torch cache release (`gc`, unloading
+  ComfyUI's models, `empty_cache`) runs only when the server has to load
+  weights, so a warm render never unloads the models of other nodes in the
+  workflow.
+- **The fallback never runs beside the server.** A request that fails cancels
+  its job and waits for the worker to stop before the spawn path starts, so two
+  engines never draw on the same GPU.
 - **LoRA travels as data, not as a tag.** The server does not read
   `<lora:file:strength>` inside the prompt, so the node strips those tags and
   sends them as the structured `lora` field instead; repeated tags for the

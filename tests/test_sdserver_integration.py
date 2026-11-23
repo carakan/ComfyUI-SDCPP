@@ -30,7 +30,7 @@ import threading
 import time
 import unittest
 import unittest.mock
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 
 PLUGIN = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 COMFY = os.path.dirname(os.path.dirname(PLUGIN))
@@ -169,7 +169,10 @@ class _FakeBase(unittest.TestCase):
     def setUp(self):
         self.server_state = _FakeSDServerState()
         _FakeSDServer.state = self.server_state
-        self.http = HTTPServer(("127.0.0.1", 0), _FakeSDServer)
+        # sd-server answers with a thread pool, and the plugin keeps one
+        # keep-alive connection open: a single-threaded fake would serve that
+        # connection forever and never accept the next one.
+        self.http = ThreadingHTTPServer(("127.0.0.1", 0), _FakeSDServer)
         port = self.http.server_address[1]
         os.environ["SDCPP_SERVER_PORT"] = str(port)
         os.environ["SDCPP_SERVER_IDLE_MINUTES"] = "0"
@@ -287,6 +290,59 @@ class TestSDServerLifecycle(_FakeBase):
         self.assertTrue(self.sd.model_loaded)
         self.assertEqual(self.sd.context_args, ["--flag"])
 
+    def test_before_load_runs_only_when_the_server_starts(self):
+        """The torch release is only worth paying when an engine must load."""
+        self._install_running_server(args=("--flag",))
+        calls = []
+        self.sd.ensure(["--flag"], env={}, before_load=lambda: calls.append("start"))
+        self.assertEqual(calls, [], "a warm server must not release ComfyUI's GPU caches")
+        self.sd.ensure(["--other"], env={}, before_load=lambda: calls.append("start"))
+        self.assertEqual(calls, ["start"])
+
+    def test_http_reuses_one_keep_alive_connection(self):
+        """The poll loop must not open a TCP connection per request."""
+        self._install_running_server(args=("--flag",))
+        self.sd._http("GET", "/sdcpp/v1/models/status")
+        connection = self.sd._conn
+        socket_ = connection.sock
+        self.assertIsNotNone(socket_)
+        self.sd._http("GET", "/sdcpp/v1/models/status")
+        self.assertIs(self.sd._conn, connection)
+        self.assertIs(self.sd._conn.sock, socket_)
+        self.sd.stop()
+        self.assertIsNone(self.sd._conn)
+
+    def test_cancel_waits_until_the_worker_stops(self):
+        """The spawn fallback may start only once the server stopped generating."""
+        seen = []
+        replies = [(200, {"status": "generating"}), (200, {"status": "generating"}),
+                   (200, {"status": "cancelled"})]
+
+        def fake_http(method, path, body=None, timeout=30):
+            seen.append(path)
+            if path.endswith("/cancel"):
+                return 200, {"status": "cancelled"}
+            return replies.pop(0)
+
+        self.sd._http = fake_http
+        with unittest.mock.patch("time.sleep"):
+            self.sd._cancel_job("job_1", wait=True)
+        self.assertTrue(seen[0].endswith("/cancel"))
+        polls = [path for path in seen if path.endswith("/job_1")]
+        self.assertEqual(len(polls), 3)
+
+    def test_interrupt_does_not_wait_for_the_worker(self):
+        """A user interrupt returns at once; the next job queues behind the stop."""
+        seen = []
+
+        def fake_http(method, path, body=None, timeout=30):
+            seen.append(path)
+            return 200, {"status": "generating"}
+
+        self.sd._http = fake_http
+        self.sd._cancel_job("job_1", wait=False)
+        self.assertEqual(seen, ["/sdcpp/v1/jobs/job_1/cancel"])
+
     def test_render_posts_base64_body_and_decodes_image(self):
         self._install_running_server(args=("--flag",))
         self.server_state.model_state = "ready"
@@ -319,6 +375,29 @@ class TestSDServerLifecycle(_FakeBase):
         self.assertIn("time", str(cm.exception).lower())
         self.assertTrue(any("/cancel" in c for c in self.server_state.cancel_calls))
         # The server process survives a user cancel; only the job was cancelled.
+        self.assertTrue(self.sd.alive())
+
+    def test_interrupt_cancels_the_job(self):
+        """ComfyUI's interrupt is a BaseException, and the job must still be cancelled.
+
+        A job left generating blocks the worker, so the next queued prompt
+        waits for the abandoned render: that is the "server mode is slow"
+        report. The interrupt has to reach the job, not just the node.
+        """
+        self._install_running_server(args=("--flag",))
+        self.server_state.hang_job = "never"
+        self.server_state.jobs["never"] = _FakeJob("never")
+        self.server_state.model_state = "ready"
+        body = m.server_request("p", "", 64, 64, 8, 1.0, 1, "euler", "discrete",
+                                -1.0, "", 1.0, True, None, [], None, None, [])
+        import comfy.model_management
+        comfy.model_management.interrupt_processing = True
+        try:
+            with self.assertRaises(BaseException):
+                self.sd.render(body, steps=8, timeout=5)
+        finally:
+            comfy.model_management.interrupt_processing = False
+        self.assertTrue(any("/cancel" in c for c in self.server_state.cancel_calls))
         self.assertTrue(self.sd.alive())
 
 
