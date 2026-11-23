@@ -59,28 +59,40 @@ restart. A wrong `SDCPP_BIN` fails fast with
 
 ### Stock or patched engines
 
-The plugin launches only standard sd.cpp arguments and inherits ComfyUI's
-environment unchanged. It does not detect a vendor, GPU, CPU architecture or
-operating system to inject tuning variables. A patched engine can still be
-configured explicitly in the launcher:
+The plugin launches only standard sd.cpp arguments. With the ToshLLM engine it
+mirrors the tuning the native app applies; a stock build gets none of it.
 
 ```bash
 export SDCPP_BIN=/path/to/your/sd-cli
 export SDCPP_SERVER_BIN=/path/to/your/sd-server  # optional
-# Any additional variables required by that build go here, before ComfyUI starts.
 ```
 
-For the ToshLLM engine, enable its complete performance preset explicitly:
+`SDCPP_TOSHLLM_ENHANCEMENTS` selects the preset:
 
-```bash
-export SDCPP_TOSHLLM_ENHANCEMENTS=1
-```
+| value | behavior |
+|---|---|
+| `1` / `true` / `on` | always on |
+| `0` / `false` / `off` | never |
+| `auto` (default) | on when the resolved engine belongs to ToshLLM (the app bundle or a checkout of the repo) |
 
-This passes `TOSH_FA_AMD=1`, `TOSH_MM_WIDE_DISABLE=1` and
-`GGML_METAL_NCB=3` to **both** `sd-cli` and `sd-server`. It does not alter
-ComfyUI's own environment or depend on macOS, Intel, a GPU model, or a binary
-path. The individual values can still be overridden by exporting them before
-ComfyUI starts. With the option unset or false, no tuning is added.
+When it is on, `sd-cli` and `sd-server` receive the same environment the app
+exports, and the sampler's defaults follow it:
+
+| variable | value |
+|---|---|
+| `TOSH_MM_WIDE_DISABLE` | `1` — the wide matmul tile is tuned for LLM prefill and costs 1.7–3% on diffusion |
+| `TOSH_FA_AMD` | `1` — the AMD flash-attention kernels are opt-in in the backend |
+| `GGML_METAL_NCB` | command buffers per step, `min(8, max(1, ceil(width*height/450000)))`, the app's formula; server mode keeps one fixed value (`SDCPP_METAL_NCB`, default `3`) because one server serves every size |
+| `TOSH_MM_ACC_HALF` | `1` when `SDCPP_HALF_PARTIALS=1` |
+| `GGML_METAL_DEVICE_INDEX` | `SDCPP_GPU_INDEX` when set |
+| `GGML_METAL_DEVICES` + `GGML_METAL_DEVICE_LIST` | `SDCPP_GPU_INDEX` and `SDCPP_AUX_GPU_INDEX` for a two-GPU split |
+| `GGML_METAL_SHARED_BUFFERS_DISABLE` | `1` when `SDCPP_FORCE_PRIVATE_BUFFERS=1` (eGPUs) |
+
+Every value is applied only when the variable is not already in ComfyUI's
+environment, so one variable can be overridden before start. The sampler's
+`flash_attention` default follows the switch, like the app's
+`--flash-attn off,diffusion=on`; `text_encoder_cpu` (`--params-backend te=cpu`)
+is on by default either way, also like the app.
 
 Which executable ran is logged on every launch. This is useful for checking
 that a workflow uses the intended engine when multiple builds are installed.

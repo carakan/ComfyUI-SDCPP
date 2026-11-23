@@ -353,15 +353,79 @@ def sdcli_path():
     return os.environ.get("SDCPP_BIN", "sd-cli")
 
 
-def sdcli_env():
-    """Environment for both engine modes, with explicit opt-in vendor tuning."""
+def _env_flag(name, default=False):
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def toshllm_enhancements():
+    """Whether to mirror the native app's ToshLLM engine tuning.
+
+    SDCPP_TOSHLLM_ENHANCEMENTS takes 1/true/yes/on, 0/false/no/off, or auto
+    (the default). auto turns it on for an engine that belongs to ToshLLM - the
+    app bundle or a checkout of this repo - so a stock sd.cpp is never handed
+    variables it does not read or flags it would reject as unknown.
+    """
+    value = os.environ.get("SDCPP_TOSHLLM_ENHANCEMENTS", "auto").strip().lower()
+    if value in {"1", "true", "yes", "on"}:
+        return True
+    if value in {"0", "false", "no", "off"}:
+        return False
+    resolved = shutil.which(sdcli_path()) or sdcli_path()
+    return "toshllm" in os.path.realpath(resolved).lower()
+
+
+def metal_ncb(width, height):
+    """Command buffers per step, the app's formula (ImageGenLimits.nCB).
+
+    One buffer per diffusion step keeps an AMD card from tripping its command
+    buffer watchdog, but each extra buffer costs a sync: the app scales the
+    count with the pixel count instead of fixing it.
+    """
+    px = int(width) * int(height)
+    return min(8, max(1, (px + 449_999) // 450_000))
+
+
+def sdcli_env(width=None, height=None):
+    """The engine's environment, mirroring ToshLLM's app when the tuning is on.
+
+    Every value is set with setdefault, so a value exported before ComfyUI
+    started still wins (SDCPP_METAL_NCB, TOSH_FA_AMD, GGML_METAL_DEVICE_INDEX...).
+    """
     env = dict(os.environ)
-    if os.environ.get("SDCPP_TOSHLLM_ENHANCEMENTS", "").strip().lower() in {
-            "1", "true", "yes", "on"}:
-        # setdefault keeps deliberate per-variable overrides effective.
-        env.setdefault("TOSH_FA_AMD", "1")
-        env.setdefault("TOSH_MM_WIDE_DISABLE", "1")
-        env.setdefault("GGML_METAL_NCB", "3")
+    if not toshllm_enhancements():
+        return env
+    # The wide matmul tile is tuned for LLM prefill shapes; on diffusion it
+    # costs 1.7% on SDXL and 3% on Wan, with byte-identical output.
+    env.setdefault("TOSH_MM_WIDE_DISABLE", "1")
+    # The flash-attention kernels for AMD are opt-in in the Metal backend;
+    # without this the engine materializes the attention table instead.
+    env.setdefault("TOSH_FA_AMD", "1")
+    if width and height:
+        env.setdefault("GGML_METAL_NCB", str(metal_ncb(width, height)))
+    else:
+        # One resident server serves every size, so its split is fixed and
+        # only an explicit override changes it.
+        env.setdefault("GGML_METAL_NCB", os.environ.get("SDCPP_METAL_NCB", "3").strip() or "3")
+    # Half accumulation for the models that were checked with it; the engine
+    # defaults to float partials because some models overflow half.
+    if _env_flag("SDCPP_HALF_PARTIALS"):
+        env.setdefault("TOSH_MM_ACC_HALF", "1")
+    # GPU pinning, the way the app exports it: one slot, or two for a split.
+    # Index 0 has to be exported too, or Metal falls back to the system default.
+    index = os.environ.get("SDCPP_GPU_INDEX", "").strip()
+    aux = os.environ.get("SDCPP_AUX_GPU_INDEX", "").strip()
+    if index and index != "-1":
+        if aux and aux not in ("-1", index):
+            env.setdefault("GGML_METAL_DEVICES", "2")
+            env.setdefault("GGML_METAL_DEVICE_LIST", f"{index},{aux}")
+        else:
+            env.setdefault("GGML_METAL_DEVICE_INDEX", index)
+    # Metal hands eGPUs shared buffers; the app forces private VRAM there.
+    if _env_flag("SDCPP_FORCE_PRIVATE_BUFFERS"):
+        env.setdefault("GGML_METAL_SHARED_BUFFERS_DISABLE", "1")
     return env
 
 
@@ -1455,9 +1519,10 @@ class SDCPPSampler:
                 "input_image": ("IMAGE", {"tooltip": "Reference images as a batch: every image in it is "
                                                      "one reference, like the numbered sockets above."}),
                 "strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.05}),
-                "flash_attention": ("BOOLEAN", {"default": False,
+                "flash_attention": ("BOOLEAN", {"default": toshllm_enhancements(),
                                                 "tooltip": "sd.cpp's flash attention: smaller activations "
-                                                           "and faster sampling on Metal."}),
+                                                           "and faster sampling on Metal. On by default for "
+                                                           "the ToshLLM engine (SDCPP_TOSHLLM_ENHANCEMENTS)."}),
                 "sigmas": ("STRING", {"default": "",
                                       "tooltip": "Explicit sigma schedule for distilled models, e.g. the "
                                                  "Qwen-Image Turbo list. Empty uses the scheduler's own."}),
@@ -1650,7 +1715,7 @@ class SDCPPSampler:
                 # down must not launch a fresh one.
                 comfy.model_management.throw_exception_if_processing_interrupted()
                 proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                        env=sdcli_env())
+                                        env=sdcli_env(width, height))
                 _sdcli_process = proc
                 try:
                     while True:
