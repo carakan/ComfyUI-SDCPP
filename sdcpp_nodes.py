@@ -465,12 +465,16 @@ def sdcli_env(width=None, height=None):
 #   SDCPP_SERVER_BIN        path to sd-server (default: next to $SDCPP_BIN)
 #   SDCPP_SERVER_HOST       default 127.0.0.1
 #   SDCPP_SERVER_PORT       default 12727 (upstream's own default is 1234)
-#   SDCPP_SERVER_IDLE_MINUTES  unload the model after this many idle minutes
-#                            (default 10; 0 disables the idle unload)
+#   SDCPP_SERVER_IDLE_MINUTES  pass --weight-residency-ttl so the engine drops
+#                            the weights after this many idle minutes
+#                            (default 10; 0 leaves them resident)
 #   SDCPP_SERVER_CONDITIONING_CACHE  prompt cache size (default 8)
+#   SDCPP_SERVER_STALL_MINUTES  cancel a job that stops moving after this many
+#                            minutes so the queue is not wedged (default 15)
 #
-# A resident server holds VRAM, so the model is unloaded once the machine goes
-# idle: the process stays up (no restart cost) but the card is free again.
+# A resident server holds VRAM. The engine frees it itself through
+# --weight-residency-ttl, so the process stays up (no restart cost) while the
+# card is released, and the next render reloads the weights.
 #
 # The plugin never depends on the server: if it cannot be started, or a
 # request fails, the render falls back to the spawn path.
@@ -516,6 +520,33 @@ def server_endpoint():
     host = os.environ.get("SDCPP_SERVER_HOST", "127.0.0.1").strip() or "127.0.0.1"
     port = int(os.environ.get("SDCPP_SERVER_PORT", "12727"))
     return host, port
+
+
+def _status_serves_model(status):
+    """True when the server can take a render as it stands.
+
+    sd-server builds the context from its command-line model flags at boot, so
+    `configured` already means the weights are resident. `ready` belongs to the
+    older vocabulary; this engine never reports it, and waiting for it kept
+    every server render asleep for the whole readiness timeout.
+    """
+    if not status:
+        return False
+    return status.get("state") in ("ready", "configured")
+
+
+def server_stall_seconds():
+    """How long a job may make no progress before it is treated as wedged.
+
+    A hung job holds the server's single worker, so every queued prompt waits
+    behind it until the one-hour render deadline. Cancelling it instead lets
+    the queue fail fast and move on. 0 disables the check.
+    """
+    try:
+        minutes = float(os.environ.get("SDCPP_SERVER_STALL_MINUTES", "15"))
+    except ValueError:
+        return 15 * 60
+    return minutes * 60 if minutes > 0 else float("inf")
 
 
 def server_idle_minutes():
@@ -679,7 +710,6 @@ class SDServer:
         self.process = None
         self.pid = None
         self.context_args = []
-        self.idle_thread = None
         self.log_handle = None
         self.log_path = None
         self.last_used = 0.0
@@ -689,10 +719,8 @@ class SDServer:
         self.lock = threading.RLock()
         self.generation_lock = threading.Lock()
         self.in_flight = 0
-        self.model_loaded = False
         # One HTTP connection for every status poll and request, protected by
-        # its own lock: the render thread, the idle watch and a second render
-        # all talk to the same server.
+        # its own lock: two renders still talk to the same server.
         self._conn = None
         self._conn_endpoint = None
         self._http_lock = threading.Lock()
@@ -834,10 +862,8 @@ class SDServer:
         self.pid = record["pid"]
         self.context_args = list(record["context_args"])
         self._pending_args = list(self.context_args)
-        self.model_loaded = status.get("state") in ("ready", "loading")
         self.last_used = time.time()
         self._log(f"recovered orphaned server pid {self.pid}")
-        self._start_idle_watch()
         return True
 
     def detach(self):
@@ -859,7 +885,6 @@ class SDServer:
             self._remove_registry()
             self.process = None
             self.pid = None
-            self.model_loaded = False
             self.context_args = []
             if self.log_handle is not None:
                 self.log_handle.close()
@@ -875,9 +900,9 @@ class SDServer:
                 )
             status = self._status()
             if status:
-                if status.get("state") == "ready":
-                    self._log("model loaded")
-                    self.model_loaded = True
+                if _status_serves_model(status):
+                    self._log("model loaded" if status.get("state") == "ready"
+                              else "model configured: the command-line context holds the weights")
                     self.context_args = list(self._pending_args)
                     self.last_used = time.time()
                     return
@@ -920,6 +945,12 @@ class SDServer:
             "--log-level", os.environ.get("SDCPP_SERVER_LOG_LEVEL", "warn"),
             "--conditioning-cache-size", os.environ.get("SDCPP_SERVER_CONDITIONING_CACHE", "8"),
         ]
+        idle_minutes = server_idle_minutes()
+        if idle_minutes > 0:
+            # The engine unloads the weights itself: this build has no
+            # models/unload endpoint, and without the ttl the card stays
+            # occupied for as long as the process lives.
+            cmd += ["--weight-residency-ttl", str(int(idle_minutes * 60))]
         for path in extra_model_dirs():
             cmd += ["--model-dir", path]
         cmd += context_args
@@ -932,7 +963,6 @@ class SDServer:
         self.context_args = list(context_args)
         self._pending_args = list(context_args)
         self._write_registry()
-        self._start_idle_watch()
         self._wait_ready()
 
     def ensure(self, context_args, env, before_load=None):
@@ -944,17 +974,24 @@ class SDServer:
         """
         with self.lock, _server_process_lock():
             if not self.alive():
+                if self.process is not None:
+                    # An engine that fell over leaves the next render paying a
+                    # full weight load with no explanation in the log.
+                    self._log(f"server exited on its own (code {self.process.poll()})")
                 self.stop()
                 self.recover()
             if self.alive() and self.context_args == list(context_args):
                 status = self._status()
-                if status and status.get("state") == "ready":
-                    self.model_loaded = True
+                if _status_serves_model(status):
                     self.last_used = time.time()
                     return True
                 if status and status.get("state") == "loading":
                     self._wait_ready()
                     return True
+                self._log(f"server is not serving a model ({status}); restarting it")
+            elif self.alive():
+                self._log("model context changed "
+                          f"({_first_difference(self.context_args, context_args)}); restarting the server")
             self.stop()
             if before_load is not None:
                 before_load()
@@ -966,40 +1003,6 @@ class SDServer:
                 self.stop()
                 raise
             return True
-
-    def _start_idle_watch(self):
-        if self.idle_thread is not None:
-            return
-
-        def watch():
-            while True:
-                time.sleep(30)
-                try:
-                    minutes = server_idle_minutes()
-                    if minutes <= 0 or not self.alive():
-                        continue
-                    with self.lock:
-                        if self.in_flight > 0:
-                            continue
-                        if time.time() - self.last_used < minutes * 60:
-                            continue
-                        status = self._status()
-                        if not status or status.get("state") != "ready":
-                            continue
-                        self._log("idle: unloading the model to free VRAM")
-                        status, payload = self._http("POST", "/sdcpp/v1/models/unload", {}, timeout=30)
-                        if status == 409 or (status == 503 and payload.get("code") == "model_busy"):
-                            # A job is still pending; try again next tick.
-                            self.last_used = time.time()
-                            continue
-                        if status == 200:
-                            self.model_loaded = False
-                            self._log("idle unload done")
-                except Exception as error:
-                    self._log(f"idle watch error: {error}")
-
-        self.idle_thread = threading.Thread(target=watch, daemon=True)
-        self.idle_thread.start()
 
     # -- render ------------------------------------------------------------
     def _cancel_job(self, job_id, wait=False, timeout=60):
@@ -1027,7 +1030,7 @@ class SDServer:
                 return
             time.sleep(0.2)
 
-    def render(self, body, steps, timeout=3600):
+    def render(self, body, steps, timeout=3600, stall_timeout=None):
         """Submit a generation and wait for it. Cancellations cancel the job."""
         with self.lock:
             self.in_flight += 1
@@ -1047,8 +1050,16 @@ class SDServer:
 
         progress = comfy.utils.ProgressBar(steps)
         deadline = time.time() + timeout
+        stall_limit = server_stall_seconds() if stall_timeout is None else stall_timeout
         completed = False
         interrupted = False
+        # The engine reports a stage and a counter. One line per stage change
+        # turns a two-minute silent wait into visible progress without logging
+        # every VAE tile; the counter alone decides whether the job still moves.
+        last_stage = None
+        last_move = None
+        last_change = time.time()
+        self._log(f"job {job_id} submitted")
         try:
             while time.time() < deadline:
                 try:
@@ -1071,6 +1082,20 @@ class SDServer:
                 total = job_progress.get("total")
                 if total:
                     progress.update(int(job_progress.get("completed") or 0))
+                stage = job_progress.get("stage")
+                if (state, stage) != last_stage:
+                    last_stage = (state, stage)
+                    if stage:
+                        self._log(f"job {job_id}: {stage}")
+                signature = (stage, job_progress.get("completed"), total)
+                if signature != last_move:
+                    last_move = signature
+                    last_change = time.time()
+                elif time.time() - last_change > stall_limit:
+                    raise RuntimeError(
+                        f"sd-server job {job_id} made no progress for {stall_limit:.0f}s "
+                        f"(stage {stage or state}); cancelling it so the queue moves"
+                    )
                 if state == "completed":
                     completed = True
                     break
@@ -1103,6 +1128,14 @@ class SDServer:
         if not out:
             raise RuntimeError("sd-server returned an image without data")
         return out
+
+
+def _first_difference(current, wanted):
+    """The first context argument that differs, so a restart is explainable."""
+    for index, (old, new) in enumerate(zip(current, wanted)):
+        if old != new:
+            return f"argument {index}: {old!r} -> {new!r}"
+    return f"{len(current)} -> {len(wanted)} arguments"
 
 
 def get_server():
@@ -1560,7 +1593,7 @@ class SDCPPLoraLoader:
     def INPUT_TYPES(cls):
         return {"required": {
             "lora": (list_loras(),),
-            "strength": ("FLOAT", {"default": 1.0, "min": -2.0, "max": 2.0, "step": 0.05}),
+            "strength": ("FLOAT", {"default": 1.0, "min": -20.0, "max": 20.0, "step": 0.05}),
         }}
 
     RETURN_TYPES = ("SDCPP_LORA",)

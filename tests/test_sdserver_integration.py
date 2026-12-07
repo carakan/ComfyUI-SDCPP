@@ -11,7 +11,7 @@ What the tests cover:
      sigma schedules, in/failed/ref image handling.
   2. LoRA merge rule: repeated paths sum their multipliers, order preserved.
   3. ensure(): reuses the running server only when the loaded context matches
-     the request; restarts on mismatch; reloads after an idle unload.
+     the request; restarts on mismatch or when the server lost its model.
   4. Idle watch: never kills the process, calls models/unload once, retries
      when busy, leaves the model alone while a render is in flight.
   5. Cancellation: a user cancel calls jobs/{id}/cancel instead of killing
@@ -20,6 +20,7 @@ What the tests cover:
 """
 
 import base64
+import contextlib
 import io
 import json
 import os
@@ -54,17 +55,16 @@ class _FakeJob:
 
 
 class _FakeSDServerState:
-    def __init__(self, fail_next_load=False, busy_next_unload=False):
-        self.model_state = "empty"          # empty | loading | ready | error
+    def __init__(self):
+        # The engine reports `configured` once its command-line context holds
+        # the weights, and `empty` when no model is configured. There is no
+        # `ready` state and no models/load or models/unload endpoint.
+        self.model_state = "empty"          # empty | configured | error
         self.recipe = None
         self.next_job_id = 0
         self.jobs = {}
         self.hang_job = None
         self.pending_args = None
-        self.fail_next_load = fail_next_load
-        self.busy_next_unload = busy_next_unload
-        self.unload_calls = 0
-        self.load_calls = 0
         self.cancel_calls = []
         self.lock = threading.Lock()
 
@@ -88,6 +88,7 @@ class _FakeSDServer(BaseHTTPRequestHandler):
         parts = self.path.rstrip("/").split("/")
         if self.path == "/sdcpp/v1/models/status":
             return self._send(200, {"state": self.state.model_state,
+                                    "origin": "command_line",
                                     "recipe": self.state.recipe,
                                     "error": None})
         if self.path == "/sdcpp/v1/capabilities":
@@ -113,26 +114,8 @@ class _FakeSDServer(BaseHTTPRequestHandler):
         body = {}
         if length:
             body = json.loads(self.rfile.read(length))
-        if self.path == "/sdcpp/v1/models/load":
-            self.state.load_calls += 1
-            if self.state.fail_next_load:
-                self.state.fail_next_load = False
-                self.state.model_state = "error"
-                return self._send(422, {"error": "load failed", "code": "model_load_failed"})
-            self.state.recipe = body.get("recipe")
-            self.state.pending_args = body.get("models", {})
-            self.state.model_state = "ready"
-            return self._send(200, {"state": "ready", "recipe": self.state.recipe})
-        if self.path == "/sdcpp/v1/models/unload":
-            self.state.unload_calls += 1
-            if self.state.busy_next_unload:
-                self.state.busy_next_unload = False
-                return self._send(409, {"error": "busy", "code": "model_busy"})
-            self.state.model_state = "empty"
-            self.state.recipe = None
-            return self._send(200, {"state": "empty"})
         if self.path == "/sdcpp/v1/img_gen":
-            if self.state.model_state != "ready":
+            if self.state.model_state == "empty":
                 return self._send(503, {"error": "no model", "code": "model_not_loaded"})
             if self.state.hang_job:
                 return self._send(202, {"id": self.state.hang_job})
@@ -183,19 +166,18 @@ class _FakeBase(unittest.TestCase):
         m.sdserver_path = lambda: "/usr/bin/true"
         # Skip the real _start and put the server straight into the loaded state.
         self._old_start = m.SDServer._start
+        state = self.server_state
 
         def patched_start(self, context_args, env):
             # Reuse the running server after the assertion we're testing.
             self.context_args = list(context_args)
             self._pending_args = list(context_args)
-            self.model_loaded = True
             self.last_used = time.time()
-            self.server_model_state = "ready"
+            state.model_state = "configured"
             # No real process is started in this test.
             if self.process is None:
                 import subprocess
                 self.process = subprocess.Popen(["sleep", "600"])
-            self._start_idle_watch()
 
         m.SDServer._start = patched_start
         self._old_sleep = time.sleep
@@ -220,10 +202,9 @@ class _FakeBase(unittest.TestCase):
         # going through _start().
         self.sd.process = self._start_process()
         self.sd.context_args = list(args)
-        self.sd.model_loaded = True
         self.sd.last_used = time.time()
-        self.server_state.model_state = "ready"
-        self.server_state.recipe = "flux"
+        self.server_state.model_state = "configured"
+        self.server_state.recipe = None
         self.sd._pending_args = list(args)
 
 
@@ -268,12 +249,13 @@ class TestRequestBuilder(unittest.TestCase):
 
 
 class TestSDServerLifecycle(_FakeBase):
-    def test_ensure_reuses_loaded_server(self):
+    def test_ensure_reuses_a_configured_server(self):
+        """`configured` is this engine's loaded state, not a pending load."""
         self._install_running_server(args=("--flag",))
+        before = self.sd.process
         self.sd.ensure(["--flag"], env={})
-        self.assertTrue(self.sd.alive())
-        self.assertTrue(self.sd.model_loaded)
-        self.assertEqual(self.server_state.load_calls, 0)
+        self.assertIs(self.sd.process, before, "a configured server was restarted")
+        self.assertEqual(self.server_state.model_state, "configured")
 
     def test_ensure_restarts_on_context_mismatch(self):
         self._install_running_server(args=("--old",))
@@ -281,14 +263,60 @@ class TestSDServerLifecycle(_FakeBase):
         # The patched _start replaces the context_args and reloads.
         self.assertEqual(self.sd.context_args, ["--new"])
 
-    def test_ensure_reloads_when_idle_emptied(self):
+    def test_ensure_restarts_when_the_server_lost_its_model(self):
         self._install_running_server(args=("--flag",))
         self.server_state.model_state = "empty"
-        self.sd.model_loaded = False
         self.sd.ensure(["--flag"], env={})
-        # _start ran and the patched version reloads.
-        self.assertTrue(self.sd.model_loaded)
+        # _start ran and the patched version installs the configured state.
+        self.assertEqual(self.server_state.model_state, "configured")
         self.assertEqual(self.sd.context_args, ["--flag"])
+
+    def test_wait_ready_returns_on_a_configured_context(self):
+        """Waiting for `ready` stalled every server render for the whole timeout.
+
+        This engine creates its context from the command-line flags at boot and
+        reports `configured`; it never produces `ready`.
+        """
+        self.server_state.model_state = "configured"
+        self.sd._pending_args = ["--flag"]
+        with unittest.mock.patch("time.sleep"):
+            self.sd._wait_ready(timeout=30)
+        self.assertEqual(self.sd.context_args, ["--flag"])
+
+    def test_start_passes_the_idle_ttl_flag(self):
+        """The engine frees idle weights itself; there is no unload endpoint."""
+        seen = {}
+
+        class _Proc:
+            pid = 4242
+            terminated = False
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                self.terminated = True
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                self.terminated = True
+
+        def fake_popen(cmd, **kwargs):
+            seen["cmd"] = cmd
+            return _Proc()
+
+        m.SDServer._start = self._old_start  # the real one, to inspect its argv
+        self.server_state.model_state = "configured"
+        with unittest.mock.patch.object(m, "sdserver_path", return_value="/usr/bin/true"), \
+             unittest.mock.patch.object(m.subprocess, "Popen", fake_popen), \
+             unittest.mock.patch.object(self.sd, "_port_is_free", return_value=True), \
+             unittest.mock.patch.object(self.sd, "_write_registry"), \
+             unittest.mock.patch.dict(os.environ, {"SDCPP_SERVER_IDLE_MINUTES": "10"}):
+            self.sd._start(["--flag"], {})
+        self.assertIn("--weight-residency-ttl", seen["cmd"])
+        self.assertEqual(seen["cmd"][seen["cmd"].index("--weight-residency-ttl") + 1], "600")
 
     def test_before_load_runs_only_when_the_server_starts(self):
         """The torch release is only worth paying when an engine must load."""
@@ -345,7 +373,7 @@ class TestSDServerLifecycle(_FakeBase):
 
     def test_render_posts_base64_body_and_decodes_image(self):
         self._install_running_server(args=("--flag",))
-        self.server_state.model_state = "ready"
+        self.server_state.model_state = "configured"
         tensor = torch.zeros((4, 4, 3))
         body = m.server_request("p", "", 64, 64, 8, 1.0, 1, "euler", "discrete",
                                 -1.0, "", 1.0, True, None, [], None, None, [tensor])
@@ -353,7 +381,7 @@ class TestSDServerLifecycle(_FakeBase):
         self.assertEqual(len(images), 1)
         self.assertEqual(images[0].size, (4, 4))
 
-    def test_render_refuses_when_model_not_loaded(self):
+    def test_render_refuses_when_no_model_is_configured(self):
         self._install_running_server(args=("--flag",))
         self.server_state.model_state = "empty"
         body = m.server_request("p", "", 64, 64, 8, 1.0, 1, "euler", "discrete",
@@ -362,12 +390,45 @@ class TestSDServerLifecycle(_FakeBase):
             self.sd.render(body, steps=8)
         self.assertIn("503", str(cm.exception))
 
+    def test_render_cancels_a_job_that_stops_moving(self):
+        """A wedged job holds the single worker, so the queue waits behind it.
+
+        The engine's job payload carries a stage and a step counter. A job that
+        repeats the same progress is not generating any more: cancel it and
+        fail the render instead of stalling every queued prompt.
+        """
+        self._install_running_server(args=("--flag",))
+        self.server_state.hang_job = "never"
+        self.server_state.jobs["never"] = _FakeJob("never")
+        body = m.server_request("p", "", 64, 64, 8, 1.0, 1, "euler", "discrete",
+                                -1.0, "", 1.0, True, None, [], None, None, [])
+        with self.assertRaises(RuntimeError) as cm:
+            self.sd.render(body, steps=8, stall_timeout=0.3)
+        self.assertIn("no progress", str(cm.exception))
+        self.assertTrue(any("/cancel" in c for c in self.server_state.cancel_calls))
+        self.assertTrue(self.sd.alive(), "the server process must survive a cancelled job")
+
+    def test_ensure_logs_why_it_restarts(self):
+        """A silent restart hides a per-render weight load behind the sampler."""
+        self._install_running_server(args=("--old",))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.sd.ensure(["--new"], env={})
+        self.assertIn("model context changed", out.getvalue())
+
+    def test_stall_watchdog_is_configurable_and_can_be_disabled(self):
+        self.assertEqual(m.server_stall_seconds(), 15 * 60)
+        with unittest.mock.patch.dict(os.environ, {"SDCPP_SERVER_STALL_MINUTES": "3"}):
+            self.assertEqual(m.server_stall_seconds(), 180)
+        with unittest.mock.patch.dict(os.environ, {"SDCPP_SERVER_STALL_MINUTES": "0"}):
+            self.assertEqual(m.server_stall_seconds(), float("inf"))
+
     def test_cancel_is_forwarded_not_killed(self):
         self._install_running_server(args=("--flag",))
         # A job that never completes: img_gen returns it forever.
         self.server_state.hang_job = "never"
         self.server_state.jobs["never"] = _FakeJob("never")
-        self.server_state.model_state = "ready"
+        self.server_state.model_state = "configured"
         body = m.server_request("p", "", 64, 64, 8, 1.0, 1, "euler", "discrete",
                                 -1.0, "", 1.0, True, None, [], None, None, [])
         with self.assertRaises(RuntimeError) as cm:
@@ -387,7 +448,7 @@ class TestSDServerLifecycle(_FakeBase):
         self._install_running_server(args=("--flag",))
         self.server_state.hang_job = "never"
         self.server_state.jobs["never"] = _FakeJob("never")
-        self.server_state.model_state = "ready"
+        self.server_state.model_state = "configured"
         body = m.server_request("p", "", 64, 64, 8, 1.0, 1, "euler", "discrete",
                                 -1.0, "", 1.0, True, None, [], None, None, [])
         import comfy.model_management
@@ -427,7 +488,7 @@ class TestServerGuards(_FakeBase):
         # img_gen hands out an id the server does not know: another server
         # answered the poll. Waiting for that job would never end.
         self.server_state.hang_job = "ghost"
-        self.server_state.model_state = "ready"
+        self.server_state.model_state = "configured"
         body = m.server_request("p", "", 64, 64, 8, 1.0, 1, "euler", "discrete",
                                 -1.0, "", 1.0, True, None, [], None, None, [])
         with self.assertRaises(RuntimeError) as cm:
@@ -571,7 +632,7 @@ class TestServerRecovery(_FakeBase):
     def test_orphaned_plugin_server_is_adopted_not_restarted(self):
         import subprocess
         import tempfile
-        self.server_state.model_state = "ready"
+        self.server_state.model_state = "configured"
         # Use a genuine owned child so the liveness check is meaningful.
         child = subprocess.Popen(["sleep", "600"])
         self.addCleanup(lambda: m._sdcli_stop(child, grace=0.1))
