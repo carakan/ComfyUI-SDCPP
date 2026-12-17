@@ -125,6 +125,39 @@ class EngineEnvTest(unittest.TestCase):
         self.assertTrue(on)
         self.assertFalse(off)
 
+    def test_full_vram_flag_values(self):
+        for value in ("1", "true", "YES", "on"):
+            os.environ["SDCPP_FULL_VRAM"] = value
+            self.assertTrue(sdcpp_nodes.full_vram_enabled(), value)
+        for value in ("0", "false", "no", "off"):
+            os.environ["SDCPP_FULL_VRAM"] = value
+            self.assertFalse(sdcpp_nodes.full_vram_enabled(), value)
+
+    def test_full_vram_defaults_in_the_node_schema(self):
+        from sdcpp_nodes import SDCPPSampler
+
+        os.environ["SDCPP_FULL_VRAM"] = "1"
+        schema = SDCPPSampler.INPUT_TYPES()["optional"]
+        self.assertTrue(schema["full_vram"][1]["default"])
+        self.assertFalse(schema["text_encoder_cpu"][1]["default"])
+        os.environ["SDCPP_FULL_VRAM"] = "0"
+        schema = SDCPPSampler.INPUT_TYPES()["optional"]
+        self.assertFalse(schema["full_vram"][1]["default"])
+        self.assertTrue(schema["text_encoder_cpu"][1]["default"])
+
+    def test_max_vram_resolution(self):
+        self.assertEqual(sdcpp_nodes.effective_max_vram(0, False), 0.0)
+        self.assertEqual(sdcpp_nodes.effective_max_vram(14, False), 14.0)
+        self.assertEqual(sdcpp_nodes.effective_max_vram(0, True), sdcpp_nodes.FULL_VRAM_CAP_GIB)
+        self.assertEqual(sdcpp_nodes.effective_max_vram(8, True), 8.0)
+        os.environ["SDCPP_MAX_VRAM"] = "12"
+        self.assertEqual(sdcpp_nodes.effective_max_vram(0, False), 12.0)
+        self.assertEqual(sdcpp_nodes.effective_max_vram(0, True), 12.0)
+        self.assertEqual(sdcpp_nodes.effective_max_vram(8, True), 8.0)
+        os.environ["SDCPP_MAX_VRAM"] = "not-a-number"
+        self.assertEqual(sdcpp_nodes.effective_max_vram(0, False), 0.0)
+        self.assertEqual(sdcpp_nodes.effective_max_vram(0, True), sdcpp_nodes.FULL_VRAM_CAP_GIB)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

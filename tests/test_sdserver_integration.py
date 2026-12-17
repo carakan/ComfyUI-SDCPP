@@ -688,16 +688,27 @@ class TestServerRecovery(_FakeBase):
 
 
 class TestEngineKnobs(unittest.TestCase):
-    def test_context_args_includes_placement_and_perf(self):
+    def setUp(self):
+        self.saved = dict(os.environ)
+        for name in ("SDCPP_FULL_VRAM", "SDCPP_MAX_VRAM"):
+            os.environ.pop(name, None)
+
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self.saved)
+
+    def _context_args(self, **kwargs):
         class Fake:
             full_checkpoint = False
             path = "/models/flux.gguf"
             display = "flux1"
-        lora = None
-        args = m.model_context_args(Fake(), None, None, [], None, lora,
-                                    max_vram=8.0, offload_to_cpu=True,
-                                    flash_attention=True, text_encoder_cpu=True,
-                                    model_args="k=v")
+        return m.model_context_args(Fake(), None, None, [], None, None, **kwargs)
+
+    def test_context_args_includes_placement_and_perf(self):
+        args = self._context_args(
+            max_vram=8.0, offload_to_cpu=True,
+            flash_attention=True, text_encoder_cpu=True,
+            model_args="k=v")
         self.assertIn("--max-vram", args)
         self.assertIn("8.0", args)
         self.assertIn("--offload-to-cpu", args)
@@ -707,6 +718,39 @@ class TestEngineKnobs(unittest.TestCase):
         self.assertIn("te=cpu", args)
         self.assertIn("--model-args", args)
         self.assertIn("k=v", args)
+        self.assertNotIn("--eager-load", args)
+
+    def test_full_vram_forces_gpu_placement(self):
+        args = self._context_args(
+            max_vram=0.0, offload_to_cpu=True, text_encoder_cpu=True,
+            flash_attention=True, full_vram=True)
+        self.assertIn("--max-vram", args)
+        self.assertEqual(args[args.index("--max-vram") + 1], str(m.FULL_VRAM_CAP_GIB))
+        self.assertIn("--eager-load", args)
+        self.assertNotIn("--offload-to-cpu", args)
+        self.assertNotIn("--params-backend", args)
+
+    def test_full_vram_env_switch_overrides_node_flags(self):
+        os.environ["SDCPP_FULL_VRAM"] = "1"
+        args = self._context_args(
+            max_vram=0.0, offload_to_cpu=True, text_encoder_cpu=True)
+        self.assertEqual(args[args.index("--max-vram") + 1], str(m.FULL_VRAM_CAP_GIB))
+        self.assertIn("--eager-load", args)
+        self.assertNotIn("--offload-to-cpu", args)
+        self.assertNotIn("--params-backend", args)
+
+    def test_full_vram_respects_explicit_max_vram(self):
+        args = self._context_args(max_vram=14.0, full_vram=True)
+        self.assertEqual(args[args.index("--max-vram") + 1], "14.0")
+        self.assertIn("--eager-load", args)
+
+    def test_max_vram_env_is_used_when_node_leaves_auto(self):
+        os.environ["SDCPP_MAX_VRAM"] = "12"
+        args = self._context_args(max_vram=0.0)
+        self.assertEqual(args[args.index("--max-vram") + 1], "12.0")
+        os.environ["SDCPP_MAX_VRAM"] = "12"
+        args = self._context_args(max_vram=8.0, full_vram=True)
+        self.assertEqual(args[args.index("--max-vram") + 1], "8.0")
 
 
 if __name__ == "__main__":

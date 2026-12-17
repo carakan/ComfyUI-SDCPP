@@ -379,6 +379,45 @@ def _env_flag(name, default=False):
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
+# A large positive --max-vram cap lets sd.cpp plan against live free plus
+# reclaimable VRAM. The default --max-vram 0 reserves 512 MiB from that figure
+# before planning, while the node's explicit max_vram can still lower the cap.
+FULL_VRAM_CAP_GIB = 64.0
+
+
+def full_vram_enabled():
+    """Whether SDCPP_FULL_VRAM asks for weights on the GPU instead of RAM.
+
+    SDCPP_FULL_VRAM takes 1/true/yes/on or 0/false/no/off. In this mode the
+    plugin keeps the text encoder's parameters on the GPU (no
+    --params-backend te=cpu), ignores offload_to_cpu, uses a high --max-vram
+    cap when the node leaves max_vram at 0, and passes --eager-load.
+    """
+    return _env_flag("SDCPP_FULL_VRAM")
+
+
+def effective_max_vram(max_vram=0.0, full_vram=False):
+    """The --max-vram value for a render, or 0 for sd.cpp's automatic default.
+
+    Node max_vram > 0 wins. Otherwise SDCPP_MAX_VRAM (GiB) is the configured
+    cap, and full-VRAM mode falls back to FULL_VRAM_CAP_GIB so sd.cpp can use
+    all available VRAM rather than the default free-minus-512-MiB plan.
+    """
+    if max_vram is not None and max_vram > 0:
+        return float(max_vram)
+    raw = os.environ.get("SDCPP_MAX_VRAM", "").strip()
+    if raw:
+        try:
+            value = float(raw)
+        except ValueError:
+            value = 0.0
+        if value > 0:
+            return value
+    if full_vram or full_vram_enabled():
+        return FULL_VRAM_CAP_GIB
+    return 0.0
+
+
 def toshllm_enhancements():
     """Whether to mirror the native app's ToshLLM engine tuning.
 
@@ -1255,11 +1294,13 @@ def cache_mode_arg(cache_mode, schedule):
 
 def model_context_args(diffusion_model, vae, tokenizer, encoders, vision_encoder, lora,
                        max_vram=0.0, offload_to_cpu=False, flash_attention=False,
-                       text_encoder_cpu=True, model_args=""):
+                       text_encoder_cpu=True, model_args="", full_vram=False):
     """The model context flags, shared by the spawn path and the server start.
 
     Both execution paths receive the same standard sd.cpp model, placement and
     performance arguments; neither path is specialized for one GPU or OS.
+    full_vram (or SDCPP_FULL_VRAM=1) overwrites the placement flags: weights and
+    the text encoder stay on the GPU and eager loading fills available VRAM.
     """
     args = []
     if diffusion_model.full_checkpoint:
@@ -1278,14 +1319,21 @@ def model_context_args(diffusion_model, vae, tokenizer, encoders, vision_encoder
         args += ["--llm_vision", vision_encoder.path]
     if lora is not None:
         args += ["--lora-model-dir", os.path.dirname(lora.path)]
-    if max_vram > 0:
-        args += ["--max-vram", str(max_vram)]
+    use_full_vram = bool(full_vram) or full_vram_enabled()
+    if use_full_vram:
+        offload_to_cpu = False
+        text_encoder_cpu = False
+    vram = effective_max_vram(max_vram, use_full_vram)
+    if vram > 0:
+        args += ["--max-vram", str(vram)]
     if offload_to_cpu:
         args += ["--offload-to-cpu"]
     if flash_attention:
         args += ["--flash-attn", "off,diffusion=on"]
     if text_encoder_cpu:
         args += ["--params-backend", "te=cpu"]
+    if use_full_vram:
+        args += ["--eager-load"]
     if model_args.strip():
         args += ["--model-args", model_args.strip()]
     return args
@@ -1694,7 +1742,9 @@ class SDCPPSampler:
                 "max_vram": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 64.0, "step": 1.0,
                                        "tooltip": "GPU budget in GiB for model weights. 0 lets sd.cpp "
                                                   "use all free VRAM; lower it when the big models do not "
-                                                  "fit (Qwen-Image 2.1 needs ~14 GiB on this GPU)."}),
+                                                  "fit (Qwen-Image 2.1 needs ~14 GiB on this GPU). "
+                                                  "full_vram raises this cap to use all available VRAM; "
+                                                  "SDCPP_MAX_VRAM sets it from the environment."}),
                 "offload_to_cpu": ("BOOLEAN", {"default": False,
                                                "tooltip": "Keep the model weights in RAM and stream them "
                                                           "to the GPU. Slower, but the 12 GB models fit "
@@ -1742,12 +1792,12 @@ class SDCPPSampler:
                 # New widgets must be appended at the END of this dict: saved
                 # workflows map widget values positionally, so inserting one
                 # earlier shifts every later value into the wrong widget.
-                "text_encoder_cpu": ("BOOLEAN", {"default": True,
-                                                 "tooltip": "Run the text encoder on the CPU "
-                                                            "(--params-backend te=cpu): it never sits in "
-                                                            "VRAM, leaving more of the card to the "
-                                                            "diffusion model and LoRAs. Slower prompt "
-                                                            "encoding."}),
+                "text_encoder_cpu": ("BOOLEAN", {"default": not full_vram_enabled(),
+                                                 "tooltip": "Keep the text encoder's parameter weights in "
+                                                            "system RAM (--params-backend te=cpu). It still "
+                                                            "computes on the GPU and stages per segment. "
+                                                            "Off keeps them in VRAM (faster prompt encoding); "
+                                                            "overridden by full_vram."}),
                 "sigma_preset": (list(SIGMA_PRESETS), {"default": "none",
                                                       "tooltip": "A published distilled schedule, which "
                                                                  "also sets the step count (the engine runs "
@@ -1761,6 +1811,11 @@ class SDCPPSampler:
                                                         "easycache are transformer models, spectrum also "
                                                         "works on UNets. Ignored for a distilled sigma "
                                                         "schedule, where every step matters."}),
+                "full_vram": ("BOOLEAN", {"default": full_vram_enabled(),
+                                          "tooltip": "Keep all weights and the text encoder in VRAM: ignores "
+                                                     "offload_to_cpu and text_encoder_cpu, raises the "
+                                                     "--max-vram cap to all available VRAM when max_vram is "
+                                                     "0, and passes --eager-load. Also SDCPP_FULL_VRAM=1."}),
             },
         }
 
@@ -1820,7 +1875,7 @@ class SDCPPSampler:
                  flash_attention=False, text_encoder_cpu=True,
                  reference_image_1=None, reference_image_2=None, reference_image_3=None,
                  sigmas="", model_args="", randomize_prompt=True,
-                 sigma_preset="none", cache_mode="off"):
+                 sigma_preset="none", cache_mode="off", full_vram=False):
         # The reference slots are batches: every image in them is one reference.
         references = []
         for group in (reference_image_1, reference_image_2, reference_image_3, input_image):
@@ -1858,7 +1913,7 @@ class SDCPPSampler:
             diffusion_model, vae, tokenizer, encoders, vision_encoder, lora,
             max_vram=max_vram, offload_to_cpu=offload_to_cpu,
             flash_attention=flash_attention, text_encoder_cpu=text_encoder_cpu,
-            model_args=model_args,
+            model_args=model_args, full_vram=full_vram,
         )
 
         if server_mode_enabled():

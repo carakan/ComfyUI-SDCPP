@@ -97,9 +97,38 @@ is on by default either way, also like the app.
 Which executable ran is logged on every launch. This is useful for checking
 that a workflow uses the intended engine when multiple builds are installed.
 
-Memory is a hardware/model constraint, not an OS one. Start with `max_vram=0`
-(the engine's live free-VRAM default); use an explicit budget such as `8` GiB
-or `offload_to_cpu` if a large model competes with other GPU applications.
+### Full-VRAM mode
+
+To keep all weights and the text encoder in VRAM instead of staging them through
+system RAM:
+
+- Set `SDCPP_FULL_VRAM=1` (`true`/`yes`/`on`) before starting ComfyUI, or enable
+  the sampler's **`full_vram`** widget for a single node. The per-node switch
+  works for saved workflows; the environment switch also overrides old workflow
+  values and needs a ComfyUI restart.
+- `SDCPP_FULL_VRAM` forces `offload_to_cpu` and `text_encoder_cpu` off. No
+  `--params-backend te=cpu` is passed, so the text encoder's weights stay on the
+  GPU; `--eager-load` is added as well.
+- With `max_vram=0`, full mode passes a high `--max-vram` cap so sd.cpp plans
+  against all live free plus reclaimable VRAM instead of its default
+  free-minus-512-MiB plan. Set `SDCPP_MAX_VRAM` (GiB) to choose a cap from the
+  environment, or set the node's `max_vram` explicitly — an explicit node value
+  wins. Full mode still cannot take VRAM from other processes, so close GPU-heavy
+  apps or stop a resident server when the card is crowded.
+- `text_encoder_cpu` keeps only the encoder's **parameter weights** in RAM
+  (`--params-backend te=cpu`); its compute still runs on Metal and stages per
+  segment. Turn it off (the full mode default) when VRAM fits to avoid that
+  staging. `--backend te=cpu` is the flag that actually runs the encoder on the
+  CPU and is much slower.
+
+In server mode, `SDCPP_SERVER_IDLE_MINUTES=0` also keeps the model resident
+instead of unloading it after 10 idle minutes.
+
+Memory is a hardware/model constraint, not an OS one. Outside full mode, start
+with `max_vram=0` (the engine's live free-VRAM default); use an explicit budget
+such as `8` GiB or `offload_to_cpu` if a large model competes with other GPU
+applications. Set `max_vram` near the card size (for example `14` on a 16 GiB
+card) when you want the planner to keep weights resident.
 
 ### Python bindings backend
 
@@ -142,9 +171,10 @@ Optional sampler inputs:
 | `vision_encoder` | the Qwen3-VL vision tower (`mmproj`), needed for reference-image (edit) workflows |
 | `lora` | a LoRA from **`SD.cpp LoRA (sd-cli)`** — see the LoRA section below |
 | `reference_image_1` / `reference_image_2` / `reference_image_3` / `reference_image_4` | one `IMAGE` each, passed as `--ref-image` in that order. `reference_image_4` is the img2img one (see below). Separate sockets, so the references do not have to share one size. sd.cpp still wants each reference to be a multiple of 32 in both directions |
-| `max_vram` | GPU budget in GiB for the model weights. `0` = use all free VRAM. Lower it (e.g. `8`) when the big models do not fit |
+| `max_vram` | GPU budget in GiB for the model weights. `0` = let sd.cpp use live free VRAM (in full mode this raises to all available VRAM). Lower it (e.g. `8`) when the big models do not fit; an explicit value also caps full mode |
 | `flash_attention` | sd.cpp flash attention on the diffusion pass (`--flash-attn off,diffusion=on`) |
-| `text_encoder_cpu` | run the text encoder on the CPU (`--params-backend te=cpu`, default on): it never sits in VRAM, leaving more of the card to the diffusion model and LoRAs, at the cost of slower prompt encoding |
+| `text_encoder_cpu` | keep the text encoder's parameter weights in system RAM (`--params-backend te=cpu`, default on). Compute remains on the GPU and stages per segment; off keeps them in VRAM (faster prompt encoding). Ignored when `full_vram` is on |
+| `full_vram` | keep all weights and the text encoder in VRAM: ignores `offload_to_cpu` and `text_encoder_cpu`, uses all available VRAM when `max_vram=0`, and adds `--eager-load`. Same as `SDCPP_FULL_VRAM=1` |
 | `sigma_preset` | a published distilled schedule (`--sigmas` + the step count it implies), e.g. `qwen-image-2.1-turbo` for Qwen-Image 2.1 Turbo: 8 intervals instead of 25 steps, the same list the native app ships. Overrides `sigmas` |
 | `cache_mode` | sd.cpp's step cache (`--cache-mode`): `cache-dit` / `easycache` on transformer models, `spectrum` on UNets too. Ignored when a distilled schedule is active, where every step is load-bearing |
 | `randomize_prompt` | keep one option of every `{a\|b\|c}` group in the positive prompt, picked at random — on by default, see below |
