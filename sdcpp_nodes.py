@@ -1,3 +1,4 @@
+import math
 import torch
 import numpy as np
 import random
@@ -351,11 +352,23 @@ SCHEDULERS = [
 # The engine's named schedules (sd-cli --help lists them), expanded to their
 # values. The numbers are what the sampler takes, so the server path, which
 # needs an array of floats, serves them the same way the spawn path does.
-# qwen-image-2.1-turbo is the distilled schedule the app ships for Qwen-Image
-# 2.1 Turbo; it runs those 8 intervals instead of 25 steps.
+# qwen-image-2.1-turbo-8step is the distilled schedule the app ships for
+# Qwen-Image 2.1 Turbo; it runs those 8 intervals instead of 25 steps.
+# The viggle-turbo presets carry raw student nodes instead of a list: the
+# pipeline shifts them per render with the image resolution (see
+# viggle_turbo_sigmas), so the values are computed from width and height.
+# Every turbo preset name carries its step count.
+VIGGLE_TURBO_NODES = {
+    5: (1.0, 0.875, 0.75, 0.5, 0.25),
+    6: (1.0, 0.9375, 0.875, 0.75, 0.5, 0.25),
+    7: (1.0, 0.9583, 0.9167, 0.875, 0.75, 0.5, 0.25),
+}
 SIGMA_PRESETS = {
     "none": "",
-    "qwen-image-2.1-turbo": "1.0,0.978453,0.95418,0.926626,0.89508,0.845148,0.704534,0.414568,0.0",
+    "qwen-image-2.1-turbo-8step": "1.0,0.978453,0.95418,0.926626,0.89508,0.845148,0.704534,0.414568,0.0",
+    "qwen-image-2.1-viggle-turbo-5step": VIGGLE_TURBO_NODES[5],
+    "qwen-image-2.1-viggle-turbo-6step": VIGGLE_TURBO_NODES[6],
+    "qwen-image-2.1-viggle-turbo-7step": VIGGLE_TURBO_NODES[7],
     "p-h3-image": "1.0,0.984753,0.967905,0.951688,0.925372,0.881923,0.810083,0.528718,0.0",
     "minimax-h3-image": "1.0,0.9675236940383911,0.8875485062599182,0.75,0.5327739119529724,0.23200887441635132,0.0",
     "hyperflow-h3-flash-4": "1.0,0.962575853,0.755781889,0.312497854,0.0",
@@ -1240,11 +1253,9 @@ def split_lora_tags(prompt):
 
 
 def parse_sigma_list(sigmas):
-    """The sigma schedule as numbers, or None when it is a preset name.
+    """The sigma schedule as numbers, or None when it is not a number list.
 
-    The server takes the schedule as an array of floats; a preset name like
-    `minimax-h3-image` has no server side equivalent, so the caller falls
-    back to the spawn path.
+    The server takes the schedule as an array of floats.
     """
     values = []
     for part in sigmas.replace(" ", "").split(","):
@@ -1257,18 +1268,43 @@ def parse_sigma_list(sigmas):
     return values or None
 
 
-def sigma_schedule(sigmas_text, preset="none"):
+def _format_sigma(value):
+    return f"{value:.6f}"
+
+
+def viggle_turbo_sigmas(nodes, width, height):
+    """The resolution-shifted Qwen-Image-2.1-viggle-turbo schedule.
+
+    Mirrors upstream's ViggleTurboSigmas: FlowMatchEulerDiscreteScheduler's
+    dynamic exponential shift with mu = calculate_shift(tokens, 256, 8192,
+    0.5, 0.9) and no shift_terminal, where tokens = (H/16) * (W/16) of the
+    render. Each raw student node t becomes exp(mu) / (exp(mu) + (1/t - 1)),
+    followed by a final 0.0.
+    """
+    tokens = round(width / 16) * round(height / 16)
+    mu = 0.5 + (0.9 - 0.5) * (tokens - 256) / (8192 - 256)
+    scale = math.exp(mu)
+    values = [scale / (scale + (1.0 / t - 1.0)) for t in nodes] + [0.0]
+    return ",".join(_format_sigma(value) for value in values)
+
+
+def sigma_schedule(preset="none", width=None, height=None):
     """The schedule to send and the step count it implies.
 
-    A preset wins over the free-text field, which stays the escape hatch for a
-    list (or an engine name such as `minimax-h3-image`) the table does not
-    carry. The engine takes one interval per pair of sigma values, so N values
-    replace N-1 steps - the way the app sizes a distilled model. A step count
-    of 0 means "leave the workflow's value alone" (a preset name, not numbers).
+    The sigma_preset node widget is the only schedule input. A preset is a
+    published distilled schedule; the resolution-shifted ones are computed
+    from the render width and height. The engine takes one interval per pair
+    of sigma values, so N values replace N-1 steps - the way the app sizes a
+    distilled model. A step count of 0 means "no preset" (the workflow's
+    scheduler and steps are used).
     """
-    schedule = SIGMA_PRESETS.get((preset or "none").strip(), "")
-    if not schedule:
-        schedule = sigmas_text.strip()
+    name = (preset or "none").strip()
+    schedule = SIGMA_PRESETS.get(name, "")
+    if isinstance(schedule, tuple):
+        if width is None or height is None:
+            raise ValueError(
+                f"sigma preset {name!r} needs the render width and height")
+        schedule = viggle_turbo_sigmas(schedule, width, height)
     if not schedule:
         return "", 0
     values = parse_sigma_list(schedule)
@@ -1775,10 +1811,6 @@ class SDCPPSampler:
                                                 "tooltip": "sd.cpp's flash attention: smaller activations "
                                                            "and faster sampling on Metal. On by default for "
                                                            "the ToshLLM engine (SDCPP_TOSHLLM_ENHANCEMENTS)."}),
-                "sigmas": ("STRING", {"default": "",
-                                      "tooltip": "Explicit sigma schedule for distilled models, e.g. the "
-                                                 "Qwen-Image Turbo list. Empty uses the scheduler's own. "
-                                                 "sigma_preset overrides this field."}),
                 "model_args": ("STRING", {"default": "",
                                           "tooltip": "Extra model args passed to sd.cpp as --model-args, "
                                                      "e.g. qwen_image_2_1_prefix_cache_type=q8_0 to shrink "
@@ -1802,9 +1834,11 @@ class SDCPPSampler:
                                                       "tooltip": "A published distilled schedule, which "
                                                                  "also sets the step count (the engine runs "
                                                                  "one interval per pair of sigma values). "
-                                                                 "Overrides the sigmas field; qwen-image-2.1-turbo "
-                                                                 "is the app's 8-step Qwen-Image 2.1 Turbo "
-                                                                 "schedule."}),
+                                                                 "qwen-image-2.1-turbo-8step is the app's "
+                                                                 "Qwen-Image 2.1 Turbo schedule; "
+                                                                 "qwen-image-2.1-viggle-turbo-5step/6step/"
+                                                                 "7step are the Viggle schedules shifted for "
+                                                                 "the render size."}),
                 "cache_mode": (CACHE_MODES, {"default": "off",
                                              "tooltip": "sd.cpp's step cache (--cache-mode): reuse a step "
                                                         "when the latents barely move. cache-dit and "
@@ -1874,7 +1908,7 @@ class SDCPPSampler:
                  reference_image_4=None, input_image=None, strength=1.0,
                  flash_attention=False, text_encoder_cpu=True,
                  reference_image_1=None, reference_image_2=None, reference_image_3=None,
-                 sigmas="", model_args="", randomize_prompt=True,
+                 model_args="", randomize_prompt=True,
                  sigma_preset="none", cache_mode="off", full_vram=False):
         # The reference slots are batches: every image in them is one reference.
         references = []
@@ -1891,7 +1925,7 @@ class SDCPPSampler:
 
         # A distilled schedule decides the step count for this render; the step
         # cache is off for it, because every one of its steps is load-bearing.
-        sigmas, schedule_steps = sigma_schedule(sigmas, sigma_preset)
+        sigmas, schedule_steps = sigma_schedule(sigma_preset, width, height)
         if schedule_steps:
             if steps != schedule_steps:
                 print(f"[sdcpp] {sigma_preset or 'the sigma schedule'} runs "

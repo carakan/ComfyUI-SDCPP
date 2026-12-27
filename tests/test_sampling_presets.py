@@ -12,6 +12,7 @@ Run it from the ComfyUI directory:
 """
 
 import os
+import re
 import sys
 import unittest
 
@@ -30,36 +31,72 @@ QWEN_TURBO = "1.0,0.978453,0.95418,0.926626,0.89508,0.845148,0.704534,0.414568,0
 
 class SigmaScheduleTest(unittest.TestCase):
     def test_turbo_preset_matches_the_app(self):
-        schedule, steps = m.sigma_schedule("", "qwen-image-2.1-turbo")
+        schedule, steps = m.sigma_schedule("qwen-image-2.1-turbo-8step")
         self.assertEqual(schedule, QWEN_TURBO)
         self.assertEqual(steps, 8)
+
+    def test_turbo_preset_names_carry_the_step_count(self):
+        names = [name for name in m.SIGMA_PRESETS if "turbo" in name]
+        self.assertTrue(names)
+        for name in names:
+            self.assertRegex(name, r"-\d+step$")
 
     def test_engine_presets_are_numbers(self):
         for name, values in m.SIGMA_PRESETS.items():
             if name == "none":
                 continue
-            parsed = m.parse_sigma_list(values)
+            if isinstance(values, tuple):
+                schedule, steps = m.sigma_schedule(name, 1024, 1024)
+                declared = int(re.search(r"-(\d+)step$", name).group(1))
+                self.assertEqual(steps, declared, name)
+                self.assertEqual(len(values), declared, name)
+                parsed = m.parse_sigma_list(schedule)
+            else:
+                parsed = m.parse_sigma_list(values)
             self.assertIsNotNone(parsed, name)
             self.assertEqual(parsed[0], 1.0, name)
             self.assertEqual(parsed[-1], 0.0, name)
 
-    def test_preset_wins_over_the_text_field(self):
-        schedule, steps = m.sigma_schedule("1.0,0.5,0.0", "qwen-image-2.1-turbo")
-        self.assertEqual(schedule, QWEN_TURBO)
-        self.assertEqual(steps, 8)
+    def test_viggle_6step_preset_matches_upstream_node(self):
+        # Upstream's ViggleTurboSigmas for 1024x1024 (tokens = 64 * 64).
+        schedule, steps = m.sigma_schedule(
+            "qwen-image-2.1-viggle-turbo-6step", 1024, 1024)
+        self.assertEqual(
+            schedule,
+            "1.000000,0.967754,0.933358,0.857192,0.666756,0.400096,0.000000")
+        self.assertEqual(steps, 6)
 
-    def test_free_text_is_the_escape_hatch(self):
-        schedule, steps = m.sigma_schedule(" 1.0, 0.7, 0.3 , 0.0 ", "none")
-        self.assertEqual(schedule, "1.0, 0.7, 0.3 , 0.0")
-        self.assertEqual(steps, 3)
+    def test_viggle_5step_and_7step_presets(self):
+        five, steps5 = m.sigma_schedule(
+            "qwen-image-2.1-viggle-turbo-5step", 1024, 1024)
+        self.assertEqual(
+            five,
+            "1.000000,0.933358,0.857192,0.666756,0.400096,0.000000")
+        self.assertEqual(steps5, 5)
+        seven, steps7 = m.sigma_schedule(
+            "qwen-image-2.1-viggle-turbo-7step", 1024, 1024)
+        self.assertEqual(
+            seven,
+            "1.000000,0.978714,0.956557,0.933358,0.857192,0.666756,"
+            "0.400096,0.000000")
+        self.assertEqual(steps7, 7)
 
-    def test_engine_name_leaves_the_steps_alone(self):
-        # The engine resolves the name; its step count is the workflow's.
-        self.assertEqual(m.sigma_schedule("minimax-h3-image", "none"), ("minimax-h3-image", 0))
+    def test_viggle_preset_shifts_with_resolution(self):
+        schedule, steps = m.sigma_schedule(
+            "qwen-image-2.1-viggle-turbo-6step", 512, 512)
+        self.assertEqual(
+            schedule,
+            "1.000000,0.962557,0.923057,0.837170,0.631512,0.363570,0.000000")
+        self.assertEqual(steps, 6)
+
+    def test_viggle_preset_needs_the_render_size(self):
+        with self.assertRaises(ValueError):
+            m.sigma_schedule("qwen-image-2.1-viggle-turbo-6step")
 
     def test_nothing_selected(self):
-        self.assertEqual(m.sigma_schedule("", "none"), ("", 0))
-        self.assertEqual(m.sigma_schedule("   ", ""), ("", 0))
+        self.assertEqual(m.sigma_schedule("none"), ("", 0))
+        self.assertEqual(m.sigma_schedule(""), ("", 0))
+        self.assertEqual(m.sigma_schedule("   "), ("", 0))
 
 
 class CacheModeTest(unittest.TestCase):
@@ -95,10 +132,19 @@ class ServerBodyTest(unittest.TestCase):
         self.assertNotIn("cache_mode", m.server_request(**self.kwargs()))
 
     def test_preset_schedule_is_numbers_on_the_wire(self):
-        schedule, steps = m.sigma_schedule("", "qwen-image-2.1-turbo")
+        schedule, steps = m.sigma_schedule("qwen-image-2.1-turbo-8step")
         body = m.server_request(**self.kwargs(steps=steps, sigmas=schedule))
         self.assertEqual(len(body["sample_params"]["custom_sigmas"]), 9)
         self.assertEqual(body["sample_params"]["sample_steps"], 8)
+
+    def test_viggle_schedule_is_numbers_on_the_wire(self):
+        schedule, steps = m.sigma_schedule(
+            "qwen-image-2.1-viggle-turbo-6step", 1024, 1024)
+        body = m.server_request(**self.kwargs(steps=steps, sigmas=schedule))
+        self.assertEqual(len(body["sample_params"]["custom_sigmas"]), 7)
+        self.assertEqual(body["sample_params"]["sample_steps"], 6)
+        self.assertAlmostEqual(
+            body["sample_params"]["custom_sigmas"][1], 0.967754, places=5)
 
 
 class SchemaTest(unittest.TestCase):
@@ -107,6 +153,14 @@ class SchemaTest(unittest.TestCase):
         self.assertEqual(schema["sigma_preset"][1]["default"], "none")
         self.assertEqual(schema["cache_mode"][1]["default"], "off")
         self.assertEqual(list(schema["sigma_preset"][0]), list(m.SIGMA_PRESETS))
+        self.assertIn("qwen-image-2.1-turbo-8step", schema["sigma_preset"][0])
+        for steps in (5, 6, 7):
+            self.assertIn(
+                f"qwen-image-2.1-viggle-turbo-{steps}step",
+                schema["sigma_preset"][0])
+        self.assertNotIn("qwen-image-2.1-turbo", schema["sigma_preset"][0])
+        self.assertNotIn("qwen-image-2.1-viggle-turbo", schema["sigma_preset"][0])
+        self.assertNotIn("sigmas", schema)
         self.assertEqual(list(schema["cache_mode"][0]), m.CACHE_MODES)
 
 

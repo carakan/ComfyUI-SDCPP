@@ -175,15 +175,21 @@ Optional sampler inputs:
 | `flash_attention` | sd.cpp flash attention on the diffusion pass (`--flash-attn off,diffusion=on`) |
 | `text_encoder_cpu` | keep the text encoder's parameter weights in system RAM (`--params-backend te=cpu`, default on). Compute remains on the GPU and stages per segment; off keeps them in VRAM (faster prompt encoding). Ignored when `full_vram` is on |
 | `full_vram` | keep all weights and the text encoder in VRAM: ignores `offload_to_cpu` and `text_encoder_cpu`, uses all available VRAM when `max_vram=0`, and adds `--eager-load`. Same as `SDCPP_FULL_VRAM=1` |
-| `sigma_preset` | a published distilled schedule (`--sigmas` + the step count it implies), e.g. `qwen-image-2.1-turbo` for Qwen-Image 2.1 Turbo: 8 intervals instead of 25 steps, the same list the native app ships. Overrides `sigmas` |
+| `sigma_preset` | a published distilled schedule (`--sigmas` + the step count it implies), e.g. `qwen-image-2.1-turbo-8step` for Qwen-Image 2.1 Turbo (8 intervals instead of 25 steps, the same list the native app ships), or `qwen-image-2.1-viggle-turbo-5step` / `-6step` / `-7step` for Viggle Turbo (raw student nodes shifted for the render width/height). The preset is the only sigma input |
 | `cache_mode` | sd.cpp's step cache (`--cache-mode`): `cache-dit` / `easycache` on transformer models, `spectrum` on UNets too. Ignored when a distilled schedule is active, where every step is load-bearing |
 | `randomize_prompt` | keep one option of every `{a\|b\|c}` group in the positive prompt, picked at random — on by default, see below |
 
 A `sigma_preset` decides the render's step count: the workflow's `steps` widget
 is replaced by one interval per pair of sigma values, the same way the app
-sizes a distilled model. `sigmas` stays the escape hatch for a custom list or
-an engine preset name (`minimax-h3-image`, `hyperflow-h3-flash-4`, …); the
-server path needs numbers, so a name there falls back to the spawn path.
+sizes a distilled model. The node has no free-text sigma field: picking
+`none` leaves the workflow's scheduler and steps alone. Every turbo preset
+name carries its step count. The viggle presets
+(`qwen-image-2.1-viggle-turbo-5step` / `-6step` / `-7step`) compute their
+values from the render width and height, matching the pipeline's
+resolution-dependent shift:
+`mu = 0.5 + (0.9 - 0.5) * (tokens - 256) / (8192 - 256)` with
+`tokens = (H/16) * (W/16)`, then `exp(mu) / (exp(mu) + (1/t - 1))` per raw
+student node and a final `0.0`.
 
 ### Server mode (one resident engine instead of a process per render)
 

@@ -46,7 +46,7 @@ SAMPLER_REQUIRED = [
 SAMPLER_OPTIONAL = [
     "vae", "text_encoder", "text_encoder_2", "tokenizer", "vision_encoder",
     "lora", "reference_image_1", "reference_image_2", "reference_image_3",
-    "reference_image_4", "input_image", "strength", "flash_attention", "sigmas", "model_args",
+    "reference_image_4", "input_image", "strength", "flash_attention", "model_args",
     "randomize_prompt", "text_encoder_cpu", "sigma_preset", "cache_mode", "full_vram",
 ]
 # The widget values of a saved workflow are positional, so this order matters.
@@ -56,7 +56,7 @@ SAMPLER_WIDGETS = [
     "prompt", "negative_prompt", "width", "height", "steps",
     "cfg_scale", "seed", "sampling_method", "scheduler", "flow_shift",
     "vae_tiling", "max_vram", "offload_to_cpu", "strength", "flash_attention",
-    "sigmas", "model_args", "randomize_prompt", "text_encoder_cpu",
+    "model_args", "randomize_prompt", "text_encoder_cpu",
     "sigma_preset", "cache_mode", "full_vram",
 ]
 # The image inputs and what they do.
